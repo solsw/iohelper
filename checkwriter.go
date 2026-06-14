@@ -10,13 +10,15 @@ import (
 // CheckWriter is an [io.Writer] implementation, that checks
 // the underlying [io.Writer] and slice data by calling
 // the provided 'check' function before each [io.Writer.Write] call.
+//
+// CheckWriter is not safe for concurrent use.
 type CheckWriter struct {
 	writer io.Writer
 	check  func(*io.Writer, []byte) error
 }
 
 // NewCheckWriter creates a new [CheckWriter] based on 'w' and 'check'.
-// If 'check' returns an error, this error is returned by [Write] method.
+// If 'check' returns an error, this error is returned by [CheckWriter.Write] method.
 // 'check' may replace the provided [io.Writer].
 func NewCheckWriter(w io.Writer, check func(*io.Writer, []byte) error) (*CheckWriter, error) {
 	if w == nil {

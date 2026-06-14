@@ -1,4 +1,4 @@
-github.com/solsw/errorhelper v0.11.0 h1:vUMPnwRzij6j2AHeK8lwkAamAa6cDT9RdvtBNaeNnfM=
-github.com/solsw/errorhelper v0.11.0/go.mod h1:rsxxWX8EqvtjqNYCT3rEyYLLP1fujqYmv6u3QA4+sWo=
-github.com/solsw/runtimehelper v0.5.0 h1:KjuoMmw+IY1nDiGReYDCLPOjcLawhStlsnb8jjcV470=
-github.com/solsw/runtimehelper v0.5.0/go.mod h1:AAn7+oAjveT8cJ6HO41IPbK9dEJoo8Fd265haZ3/KpY=
+github.com/solsw/errorhelper v0.11.5 h1:0i4cnU3EvgQ5+mOozNxdHaGMxjXZ7JUiPKrlJXOij7E=
+github.com/solsw/errorhelper v0.11.5/go.mod h1:tox5brA9+pZkrUuXTzC/Fhqpw4ZYc5JCULQXBoeuoZY=
+github.com/solsw/runtimehelper v0.6.0 h1:Gg52L1+MBVeHYxqF/LvG+HSB8TiyPlHXvvA112wJ2R0=
+github.com/solsw/runtimehelper v0.6.0/go.mod h1:AAn7+oAjveT8cJ6HO41IPbK9dEJoo8Fd265haZ3/KpY=

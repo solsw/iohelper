@@ -27,14 +27,19 @@ type NonBlockWriter struct {
 	ctx       context.Context
 	wr        io.Writer
 	ch        chan []byte
+	quit      chan struct{}
+	mu        sync.RWMutex
 	lr        atomic.Pointer[lastResult]
 	done      sync.WaitGroup
 	closed    atomic.Bool
 	onceClose sync.Once
+	onceQuit  sync.Once
 	writing   atomic.Bool
 }
 
 // NewNonBlockWriter creates a new [NonBlockWriter].
+// 'ctx' - context that, when its [context.Context.Err] becomes non-nil, closes the [NonBlockWriter]
+// (defaults to [context.Background] if nil).
 // 'w' - wrapped [io.Writer].
 // 'size' - buffer size of the underlying chan []byte (defaults to [math.MaxInt16] if zero or negative).
 // 'onError' (if not nil) is called if the wrapped [io.Writer.Write] returns an error.
@@ -44,45 +49,79 @@ func NewNonBlockWriter(ctx context.Context, w io.Writer, size int, onError func(
 	if w == nil {
 		return nil, errorhelper.CallerError(errors.New("nil writer"))
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if size < 1 {
 		size = math.MaxInt16
 	}
 	newnbw := NonBlockWriter{
-		ctx: ctx,
-		wr:  w,
-		ch:  make(chan []byte, size),
+		ctx:  ctx,
+		wr:   w,
+		ch:   make(chan []byte, size),
+		quit: make(chan struct{}),
 	}
 	newnbw.done.Add(1)
 	go func(nbw *NonBlockWriter) {
-		for bb := range nbw.ch {
-			if ctxErr := nbw.ctx.Err(); ctxErr != nil {
-				nbw.lr.Store(&lastResult{err: ctxErr})
-				break
-			}
-			nbw.writing.Store(true)
-			n, err := nbw.wr.Write(bb)
-			nbw.lr.Store(&lastResult{n: n, err: err})
-			nbw.writing.Store(false)
-			if err != nil && onError != nil && onError(err) {
-				break
+		defer nbw.done.Done()
+		for {
+			select {
+			case <-nbw.ctx.Done():
+				// React to cancellation even while idle, so a cancelled context
+				// always closes the writer instead of leaking this goroutine.
+				nbw.lr.Store(&lastResult{err: nbw.ctx.Err()})
+				nbw.shutdown()
+				return
+			case bb, ok := <-nbw.ch:
+				if !ok {
+					// 'ch' was closed by Close and is now drained: graceful shutdown.
+					return
+				}
+				if ctxErr := nbw.ctx.Err(); ctxErr != nil {
+					nbw.lr.Store(&lastResult{err: ctxErr})
+					nbw.shutdown()
+					return
+				}
+				nbw.writing.Store(true)
+				n, err := nbw.wr.Write(bb)
+				nbw.lr.Store(&lastResult{n: n, err: err})
+				nbw.writing.Store(false)
+				if err != nil && onError != nil && onError(err) {
+					nbw.shutdown()
+					return
+				}
 			}
 		}
-		nbw.closed.Store(true)
-		nbw.done.Done()
 	}(&newnbw)
 	return &newnbw, nil
 }
 
+// shutdown marks the NonBlockWriter as closed and wakes any blocked Write call.
+// It is safe to call from multiple goroutines and more than once.
+func (nbw *NonBlockWriter) shutdown() {
+	nbw.closed.Store(true)
+	nbw.onceQuit.Do(func() { close(nbw.quit) })
+}
+
+// closedError builds the error reported by Write once the NonBlockWriter is closed,
+// wrapping the last wrapped-writer error (if any).
+func (nbw *NonBlockWriter) closedError() error {
+	if lr := nbw.lr.Load(); lr != nil && lr.err != nil {
+		return fmt.Errorf("NonBlockWriter is closed: %w", lr.err)
+	}
+	return errors.New("NonBlockWriter is closed")
+}
+
 // Write implements the [io.Writer] interface.
+// Write does not block on the wrapped [io.Writer.Write] call, but it does block
+// if the underlying buffer (see 'size' in [NewNonBlockWriter]) is full,
+// until the wrapped [io.Writer] drains it or 'nbw' is closed.
 // Write returns an error only if 'nbw' is closed.
 // An error (if any) returned by the wrapped [io.Writer.Write] call is returned
 // by [NonBlockWriter.Close] or [NonBlockWriter.LastResult] methods.
 func (nbw *NonBlockWriter) Write(p []byte) (int, error) {
 	if nbw.closed.Load() {
-		if lr := nbw.lr.Load(); lr != nil && lr.err != nil {
-			return 0, fmt.Errorf("NonBlockWriter is closed: %w", lr.err)
-		}
-		return 0, errors.New("NonBlockWriter is closed")
+		return 0, nbw.closedError()
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -93,8 +132,21 @@ func (nbw *NonBlockWriter) Write(p []byte) (int, error) {
 	locp := make([]byte, len(p))
 	// fmt.Printf("%p\n", locp) <- prints different addresses
 	copy(locp, p)
-	nbw.ch <- locp
-	return len(p), nil
+	// The read lock is held across the channel send so that Close (which takes the
+	// write lock before closing 'ch') cannot close the channel while a send is in
+	// flight - that prevents a "send on closed channel" panic. The 'quit' branch
+	// guarantees the send never blocks forever once shutdown has begun.
+	nbw.mu.RLock()
+	defer nbw.mu.RUnlock()
+	if nbw.closed.Load() {
+		return 0, nbw.closedError()
+	}
+	select {
+	case nbw.ch <- locp:
+		return len(p), nil
+	case <-nbw.quit:
+		return 0, nbw.closedError()
+	}
 }
 
 // Close waits for the wrapped [io.Writer] to finish writing
@@ -102,8 +154,13 @@ func (nbw *NonBlockWriter) Write(p []byte) (int, error) {
 // Close implements the [io.Closer] interface.
 func (nbw *NonBlockWriter) Close() error {
 	nbw.onceClose.Do(func() {
-		nbw.closed.Store(true)
+		nbw.shutdown()
+		// Acquiring the write lock waits for every in-flight Write to leave its
+		// send; afterwards no goroutine can be sending, so closing 'ch' is safe
+		// and lets the consumer goroutine drain buffered data and exit.
+		nbw.mu.Lock()
 		close(nbw.ch)
+		nbw.mu.Unlock()
 		nbw.done.Wait()
 	})
 	if lr := nbw.lr.Load(); lr != nil {
