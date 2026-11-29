@@ -43,6 +43,8 @@ type NonBlockWriter struct {
 // 'w' - wrapped [io.Writer].
 // 'size' - buffer size of the underlying chan []byte (defaults to [math.MaxInt16] if zero or negative).
 // 'onError' (if not nil) is called if the wrapped [io.Writer.Write] returns an error.
+// It runs on the writer goroutine. Use a separate destination for diagnostics.
+// Calling Close from onError would wait for the callback itself.
 // If 'onError' returns true (or ctx.Err() returns a non-nil error), [NonBlockWriter] is closed
 // and any remaining non-written data is discarded by [NonBlockWriter.Close] method.
 func NewNonBlockWriter(ctx context.Context, w io.Writer, size int, onError func(error) bool) (*NonBlockWriter, error) {
@@ -73,13 +75,13 @@ func NewNonBlockWriter(ctx context.Context, w io.Writer, size int, onError func(
 				nbw.shutdown()
 				return
 			case bb, ok := <-nbw.ch:
-				if !ok {
-					// 'ch' was closed by Close and is now drained: graceful shutdown.
-					return
-				}
 				if ctxErr := nbw.ctx.Err(); ctxErr != nil {
 					nbw.lr.Store(&lastResult{err: ctxErr})
 					nbw.shutdown()
+					return
+				}
+				if !ok {
+					// Close drained the queue without cancellation.
 					return
 				}
 				nbw.writing.Store(true)
@@ -123,6 +125,9 @@ func (nbw *NonBlockWriter) Write(p []byte) (int, error) {
 	if nbw.closed.Load() {
 		return 0, nbw.closedError()
 	}
+	if err := nbw.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -146,11 +151,14 @@ func (nbw *NonBlockWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	case <-nbw.quit:
 		return 0, nbw.closedError()
+	case <-nbw.ctx.Done():
+		return 0, nbw.ctx.Err()
 	}
 }
 
 // Close waits for the wrapped [io.Writer] to finish writing
 // and returns the error (if any) returned by the last wrapped [io.Writer.Write] call.
+// If cancellation stops the worker, Close returns the context error.
 // Close implements the [io.Closer] interface.
 func (nbw *NonBlockWriter) Close() error {
 	nbw.onceClose.Do(func() {
@@ -162,6 +170,8 @@ func (nbw *NonBlockWriter) Close() error {
 		close(nbw.ch)
 		nbw.mu.Unlock()
 		nbw.done.Wait()
+		// An aborted worker can leave payloads in the closed channel.
+		nbw.ch = nil
 	})
 	if lr := nbw.lr.Load(); lr != nil {
 		return lr.err
@@ -170,6 +180,7 @@ func (nbw *NonBlockWriter) Close() error {
 }
 
 // LastResult returns result of the last wrapped [io.Writer.Write] call.
+// If cancellation stopped the worker, it returns zero and the context error.
 func (nbw *NonBlockWriter) LastResult() (int, error) {
 	if lr := nbw.lr.Load(); lr != nil {
 		return lr.n, lr.err

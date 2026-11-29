@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,6 +98,77 @@ func TestNonBlockWriter_ContextCancel(t *testing.T) {
 	nbw.Write([]byte("x"))
 	if err := nbw.Close(); !errors.Is(err, context.Canceled) {
 		t.Errorf("Close() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestNonBlockWriter_CancelWhileDestinationBlocked(t *testing.T) {
+	for _, name := range []string{"space available", "queue full"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				release := make(chan struct{})
+				nbw, _ := NewNonBlockWriter(ctx, writerFunc(func(p []byte) (int, error) {
+					<-release
+					return len(p), nil
+				}), 1, nil)
+				defer nbw.Close()
+				defer close(release)
+				defer cancel()
+				nbw.Write([]byte("in flight"))
+				synctest.Wait()
+
+				if name == "queue full" {
+					nbw.Write([]byte("queued"))
+				} else {
+					cancel()
+				}
+				result := make(chan lastResult, 1)
+				go func() {
+					n, err := nbw.Write([]byte("next"))
+					result <- lastResult{n: n, err: err}
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case r := <-result:
+					if r.n != 0 || !errors.Is(r.err, context.Canceled) {
+						t.Errorf("Write = (%d, %v), want (0, context.Canceled)", r.n, r.err)
+					}
+				default:
+					t.Error("Write still blocked after cancellation")
+				}
+			})
+		})
+	}
+}
+
+func TestNonBlockWriter_CloseImmediatelyAfterCancel(t *testing.T) {
+	for range 64 {
+		ctx, cancel := context.WithCancel(context.Background())
+		nbw, _ := NewNonBlockWriter(ctx, discardWriter{}, 1, nil)
+		cancel()
+		if err := nbw.Close(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Close = %v, want context.Canceled", err)
+		}
+	}
+}
+
+func TestNonBlockWriter_CloseReleasesAbortedQueue(t *testing.T) {
+	fail := make(chan struct{})
+	sentinel := errors.New("write failed")
+	nbw, _ := NewNonBlockWriter(nil, writerFunc(func([]byte) (int, error) {
+		<-fail
+		return 0, sentinel
+	}), 1, func(error) bool { return true })
+	nbw.Write([]byte("in flight"))
+	nbw.Write([]byte("queued"))
+	close(fail)
+	if err := nbw.Close(); !errors.Is(err, sentinel) {
+		t.Fatalf("Close = %v, want %v", err, sentinel)
+	}
+	if n := len(nbw.ch); n != 0 {
+		t.Errorf("closed writer retains %d queued payloads", n)
 	}
 }
 
